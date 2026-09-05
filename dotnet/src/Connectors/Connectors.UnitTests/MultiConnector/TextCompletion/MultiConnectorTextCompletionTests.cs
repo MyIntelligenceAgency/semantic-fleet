@@ -102,14 +102,15 @@ public sealed class MultiConnectorTextCompletionTests : MultiConnectorTestsBase
     /// In this theory, we test that the multi-connector analysis is able to optimize the cost per request and duration of a multi-connector completion, with a primary connector capable of handling all 4 arithmetic operation, and secondary connectors only capable of performing 1 each. Depending on their respective performances in parameters and the respective weights of duration and cost in the analysis settings, the multi-connector analysis should be able to determine the best connector to account for the given preferences.
     /// </summary>
     [Theory]
-    [InlineData(20, 0.02, 2, 0.01, 1, 1, 0.01)]
-    [InlineData(20, 0.02, 2, 0.1, 1, 1, 0.02)]
-    [InlineData(20, 0.02, 2, 0.1, 1, 0, 0.1)]
+    [InlineData(20, 0.02, 2, 0.01, 1, 1, 0.01, "Secondary")]
+    [InlineData(20, 0.02, 2, 0.1, 1, 1, 0.02, "Primary")]
+    [InlineData(20, 0.02, 2, 0.1, 1, 0, 0.1, "Secondary")]
     public async Task MultiConnectorAnalysisShouldDecreaseCostsAsync(int primaryDuration = 2, decimal primaryCost = 0.02m, int secondaryDuration = 1,
         decimal secondaryCost = 0.01m,
         double durationWeight = 1,
         double costWeight = 1,
-        decimal expectedCost = 0.01m)
+        decimal expectedCost = 0.01m,
+        string expectedConnector = "Secondary")
     {
         //Arrange
 
@@ -180,8 +181,6 @@ public sealed class MultiConnectorTextCompletionTests : MultiConnectorTestsBase
 
         var firstPassEffectiveCost = creditor.OngoingCost;
         decimal firstPassExpectedCost = primaryResults.Sum(tuple => tuple.expectedCost);
-        //We remove the first prompt in time measurement because it is longer on first pass due to warmup
-        var firstPassDurationAfterWarmup = TimeSpan.FromTicks(primaryResults.Skip(1).Sum(tuple => tuple.duration.Ticks));
 
         // We disable prompt sampling to ensure no other tests are generated
         settings.EnablePromptSampling = false;
@@ -199,10 +198,6 @@ public sealed class MultiConnectorTextCompletionTests : MultiConnectorTestsBase
         decimal secondPassExpectedCost = secondaryResults.Sum(tuple => tuple.expectedCost);
         var secondPassEffectiveCost = creditor.OngoingCost;
 
-        //We also remove the first prompt in time measurement on second pass to align comparison
-
-        var secondPassDurationAfterWarmup = TimeSpan.FromTicks(secondaryResults.Skip(1).Sum(tuple => tuple.duration.Ticks));
-
         // Assert
 
         for (int index = 0; index < completionJobs.Length; index++)
@@ -218,13 +213,18 @@ public sealed class MultiConnectorTextCompletionTests : MultiConnectorTestsBase
 
         Assert.Equal(secondPassExpectedCost, secondPassEffectiveCost);
 
-        //Routing quality is proven exactly by the cost asserts above: for every theory row, expectedCost encodes the
-        //expected connector choice (primary cost when the weighted analysis should keep the primary, secondary cost
-        //otherwise), and the creditor accumulates the real per-connector cost of the second pass, so a single
-        //misrouted prompt breaks the equality. The former wall-clock gain-window ratio was machine-fragile in both
-        //directions (its lower bound failed on fast machines, its upper bound on loaded ones - issue #86): we only
-        //keep a coarse guard that the optimized settings did not make things catastrophically slower.
-        Assert.True(secondPassDurationAfterWarmup <= firstPassDurationAfterWarmup * 3,
-            $"Second pass {secondPassDurationAfterWarmup} should not be drastically slower than first pass {firstPassDurationAfterWarmup}.");
+        // The chosen connector per prompt is derived deterministically from the analysis's
+        // suggested settings through the production routing, never from wall-clock (which
+        // depends on machine load and flaked on Windows CI). Only the identity of the
+        // connector selected by the weighted comparer is asserted; the arithmetic and cost
+        // assertions above are kept unchanged.
+        for (int index = 0; index < completionJobs.Length; index++)
+        {
+            var promptSettings = optimizationResults.SuggestedSettings.GetPromptSettings(completionJobs[index], out _);
+            var chosen = promptSettings.SelectAppropriateTextCompletion(completionJobs[index], completions, optimizationResults.SuggestedSettings.ConnectorComparer);
+            var operation = ArithmeticEngine.ParsePrompt(completionJobs[index].Prompt).operation;
+            var expectedName = expectedConnector == "Primary" ? "Primary" : $"Secondary - {operation}";
+            Assert.Equal(expectedName, chosen.namedTextCompletion.Name);
+        }
     }
 }
