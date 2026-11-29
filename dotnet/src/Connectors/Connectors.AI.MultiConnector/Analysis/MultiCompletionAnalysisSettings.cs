@@ -15,6 +15,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.SemanticKernel;
 using Microsoft.SemanticKernel.Text;
+using MyIA.SemanticKernel.Connectors.AI.MultiConnector.Diagnostics;
 using MyIA.SemanticKernel.Connectors.AI.MultiConnector.PromptSettings;
 
 namespace MyIA.SemanticKernel.Connectors.AI.MultiConnector.Analysis;
@@ -406,6 +407,14 @@ public class MultiCompletionAnalysisSettings : IDisposable
         {
             completionAnalysis = this.LoadMultiCompletionAnalysis();
             completionAnalysis.Timestamp = DateTime.Now;
+
+            // The pipeline may loop over several passes; the tag keeps the size of the batch the run started from.
+            var analyzeActivity = MultiConnectorDiagnostics.CurrentAnalyzeActivity();
+            if (analyzeActivity != null && analyzeActivity.GetTagItem(MultiConnectorDiagnostics.BatchSizeTag) == null)
+            {
+                analyzeActivity.SetTag(MultiConnectorDiagnostics.BatchSizeTag, completionAnalysis.Samples.Count);
+            }
+
             List<ConnectorTest>? tests = null;
 
             // Run new tests
@@ -574,6 +583,7 @@ public class MultiCompletionAnalysisSettings : IDisposable
             tasks.Add(Task.Run(async () =>
             {
                 await testSemaphore.WaitAsync(analysisJob.CancellationToken).ConfigureAwait(false);
+                Activity? testActivity = null;
                 try
                 {
                     var stopWatch = Stopwatch.StartNew();
@@ -588,6 +598,19 @@ public class MultiCompletionAnalysisSettings : IDisposable
                         if (settingChanged)
                         {
                             session.CallJob = new CompletionJob(session.CallJob.Prompt, adjustedSettings);
+                        }
+                    }
+
+                    // Child span of the analysis run: one per call made to a candidate connector.
+                    testActivity = MultiConnectorDiagnostics.AnalyzeSource.StartActivity(MultiConnectorDiagnostics.TestConnectorActivityName, ActivityKind.Client);
+                    if (testActivity != null)
+                    {
+                        testActivity.SetTag(MultiConnectorDiagnostics.ConnectorNameTag, namedTextCompletion.Name);
+
+                        var testModelId = session.CallJob.RequestSettings?.ModelId;
+                        if (!string.IsNullOrEmpty(testModelId))
+                        {
+                            testActivity.SetTag(MultiConnectorDiagnostics.ModelNameTag, testModelId);
                         }
                     }
 
@@ -607,10 +630,14 @@ public class MultiCompletionAnalysisSettings : IDisposable
                 }
                 catch (KernelException exception)
                 {
+                    // The description is fixed on purpose: an exception message may carry prompt or result text.
+                    testActivity?.SetStatus(ActivityStatusCode.Error, "Connector test failed");
+
                     analysisJob.Logger?.LogError(exception, "Failed to run test prompt with connector {2}\nException:{0}Prompt:\n{1} ", exception, exception.ToString(), testJob.Prompt, namedTextCompletion.Name);
                 }
                 finally
                 {
+                    testActivity?.Dispose();
                     testSemaphore.Release();
                 }
             }, analysisJob.CancellationToken));
@@ -701,51 +728,82 @@ public class MultiCompletionAnalysisSettings : IDisposable
 
         var vettingSession = analysisJob.Settings.GetMultiCompletionSession(vettingJob, analysisJob.TextCompletions, analysisJob.Logger);
 
-        string completionResult;
-        var stopWatch = Stopwatch.StartNew();
+        // Child span of the analysis run: one per call made to the vetting connector. It is nested under the ambient
+        // activity of its caller, the analysis span during a pipeline run, whatever the host ambient activity otherwise.
+        var evaluateActivity = MultiConnectorDiagnostics.AnalyzeSource.StartActivity(MultiConnectorDiagnostics.EvaluateConnectorActivityName, ActivityKind.Client);
         try
         {
-            completionResult = await vettingCompletion.TextCompletion.CompleteAsync(vettingJob.Prompt, vettingJob.RequestSettings, analysisJob.CancellationToken).ConfigureAwait(false) ?? "false";
-            stopWatch.Stop();
-        }
-        catch (KernelException exception)
-        {
-            analysisJob.Logger?.LogError(exception, "Failed to evaluate test prompt, exception thrown, with vetting connector {2}\nException:{0}\nVetting Prompt:\n{1}\n", exception, exception.ToString(), vettingJob.Prompt, vettingCompletion.Name);
-            return null;
-        }
+            if (evaluateActivity != null)
+            {
+                evaluateActivity.SetTag(MultiConnectorDiagnostics.ConnectorNameTag, vettingCompletion.Name);
+                evaluateActivity.SetTag(MultiConnectorDiagnostics.CandidateNameTag, connectorTest.ConnectorName);
 
-        var elapsed = stopWatch.Elapsed;
+                var vettingModelId = vettingJob.RequestSettings?.ModelId;
+                if (!string.IsNullOrEmpty(vettingModelId))
+                {
+                    evaluateActivity.SetTag(MultiConnectorDiagnostics.ModelNameTag, vettingModelId);
+                }
+            }
 
-        bool isVetted;
-        if (completionResult.Equals("true", StringComparison.OrdinalIgnoreCase))
-        {
-            isVetted = true;
+            string completionResult;
+            var stopWatch = Stopwatch.StartNew();
+            try
+            {
+                completionResult = await vettingCompletion.TextCompletion.CompleteAsync(vettingJob.Prompt, vettingJob.RequestSettings, analysisJob.CancellationToken).ConfigureAwait(false) ?? "false";
+                stopWatch.Stop();
+            }
+            catch (KernelException exception)
+            {
+                // The description is fixed on purpose: an exception message may carry prompt or result text.
+                evaluateActivity?.SetStatus(ActivityStatusCode.Error, "Connector evaluation failed");
+
+                analysisJob.Logger?.LogError(exception, "Failed to evaluate test prompt, exception thrown, with vetting connector {2}\nException:{0}\nVetting Prompt:\n{1}\n", exception, exception.ToString(), vettingJob.Prompt, vettingCompletion.Name);
+                return null;
+            }
+
+            var elapsed = stopWatch.Elapsed;
+
+            bool isVetted;
+            string verdict;
+            if (completionResult.Equals("true", StringComparison.OrdinalIgnoreCase))
+            {
+                isVetted = true;
+                verdict = MultiConnectorDiagnostics.VettedVerdict;
+            }
+            else if (completionResult.Equals("false", StringComparison.OrdinalIgnoreCase))
+            {
+                isVetted = false;
+                verdict = MultiConnectorDiagnostics.RejectedVerdict;
+            }
+            else
+            {
+                analysisJob.Logger?.LogError("Failed to evaluate test prompt, primary connector answer not valid, with vetting connector {2}\nVetting Prompt:\n{1}\n", completionResult, vettingJob.Prompt, vettingCompletion.Name);
+                isVetted = false;
+                verdict = MultiConnectorDiagnostics.UnparseableVerdict;
+            }
+
+            evaluateActivity?.SetTag(MultiConnectorDiagnostics.VettingVerdictTag, verdict);
+
+            var toReturn = new ConnectorPromptEvaluation
+            {
+                Test = connectorTest,
+                VettingConnector = vettingCompletion.Name,
+                Duration = elapsed,
+                IsVetted = isVetted,
+            };
+
+            analysisJob.Logger?.LogDebug("Evaluated connector {0},\nVetted:{1} by vetting connector:{2} from: \nVetting prompt:\n{3}\n",
+                toReturn.Test.ConnectorName,
+                toReturn.IsVetted,
+                toReturn.VettingConnector,
+                analysisJob.Settings.GeneratePromptLog(vettingSession.CallJob.Prompt));
+
+            return toReturn;
         }
-        else if (completionResult.Equals("false", StringComparison.OrdinalIgnoreCase))
+        finally
         {
-            isVetted = false;
+            evaluateActivity?.Dispose();
         }
-        else
-        {
-            analysisJob.Logger?.LogError("Failed to evaluate test prompt, primary connector answer not valid, with vetting connector {2}\nVetting Prompt:\n{1}\n", completionResult, vettingJob.Prompt, vettingCompletion.Name);
-            isVetted = false;
-        }
-
-        var toReturn = new ConnectorPromptEvaluation
-        {
-            Test = connectorTest,
-            VettingConnector = vettingCompletion.Name,
-            Duration = elapsed,
-            IsVetted = isVetted,
-        };
-
-        analysisJob.Logger?.LogDebug("Evaluated connector {0},\nVetted:{1} by vetting connector:{2} from: \nVetting prompt:\n{3}\n",
-            toReturn.Test.ConnectorName,
-            toReturn.IsVetted,
-            toReturn.VettingConnector,
-            analysisJob.Settings.GeneratePromptLog(vettingSession.CallJob.Prompt));
-
-        return toReturn;
     }
 
     private MultiCompletionAnalysis SaveEvaluationsReturnNeedSuggestion(List<ConnectorPromptEvaluation>? newEvaluations, MultiCompletionAnalysis completionAnalysis, out bool needSuggestion, ILogger? logger)
@@ -912,8 +970,10 @@ public class MultiCompletionAnalysisSettings : IDisposable
         {
             while (await this._analysisChannel.Reader.WaitToReadAsync(currentAnalysisJob.CancellationToken).ConfigureAwait(false))
             {
+                var coalescedJobs = 0;
                 while (this._analysisChannel.Reader.TryRead(out var newAnalysisJob))
                 {
+                    coalescedJobs++;
                     currentAnalysisJob = newAnalysisJob;
                     if (!currentAnalysisJob.CancellationToken.IsCancellationRequested)
                     {
@@ -931,9 +991,35 @@ public class MultiCompletionAnalysisSettings : IDisposable
                 }
 
                 currentAnalysisJob.Logger?.LogTrace(message: "AnalyzeDataAsync launches new test and analysis pipeline");
-                // Evaluate the test
 
-                await this.RunAnalysisPipelineAsync(currentAnalysisJob, this.AnalysisAwaitsManualTrigger).ConfigureAwait(false);
+                // The manual trigger is a debugging affordance: its wait is not analysis work and stays out of the span,
+                // which measures the run only.
+                if (this.AnalysisAwaitsManualTrigger)
+                {
+                    await this.WaitForManualTriggerAsync().ConfigureAwait(false);
+                }
+
+                // Level 2 of the double queue: every trigger drained above collapses into the single run below.
+                // The span is nested under the collection span carried by the job, and the count states the collapse.
+                // It is scoped to the run: the stage goes back to waiting for triggers as soon as the run is over.
+                using var analyzeActivity = MultiConnectorDiagnostics.AnalyzeSource.StartActivity(
+                    MultiConnectorDiagnostics.AnalyzeSamplesActivityName,
+                    ActivityKind.Consumer,
+                    currentAnalysisJob.ParentActivityContext);
+                analyzeActivity?.SetTag(MultiConnectorDiagnostics.CoalescedJobsTag, coalescedJobs);
+
+                try
+                {
+                    // Evaluate the test
+                    await this.RunAnalysisPipelineAsync(currentAnalysisJob, false).ConfigureAwait(false);
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    // The description is fixed on purpose: an exception message may carry prompt or result text.
+                    analyzeActivity?.SetStatus(ActivityStatusCode.Error, "AnalyzeDataAsync task failed");
+
+                    throw;
+                }
             }
         }
         catch (OperationCanceledException exception)
@@ -969,6 +1055,10 @@ public class MultiCompletionAnalysisSettings : IDisposable
         return Task.Factory.StartNew(
             async () =>
             {
+                // The long running thread otherwise inherits the ambient activity of whoever started the analysis,
+                // that is the first collection span: the analysis spans must be parented by their own job only.
+                Activity.Current = null;
+
                 initialJob.Logger?.LogTrace("\n# Background Analysis task was started\n");
 
                 using (CancellationTokenSource linkedCts =
