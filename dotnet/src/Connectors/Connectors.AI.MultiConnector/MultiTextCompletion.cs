@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -13,6 +14,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.SemanticKernel;
 using Microsoft.SemanticKernel.TextGeneration;
 using MyIA.SemanticKernel.Connectors.AI.MultiConnector.Analysis;
+using MyIA.SemanticKernel.Connectors.AI.MultiConnector.Diagnostics;
 
 namespace MyIA.SemanticKernel.Connectors.AI.MultiConnector;
 
@@ -197,6 +199,10 @@ public class MultiTextCompletion : ITextGenerationService
         Task.Factory.StartNew(
             async () =>
             {
+                // The long running thread otherwise inherits the ambient activity of whoever constructed the connector:
+                // the collection spans start from the connector itself, not from a host request that happened to create it.
+                Activity.Current = null;
+
                 while (!cancellationToken.IsCancellationRequested)
                 {
                     await this.CollectSamplesAsync(cancellationToken).ConfigureAwait(false);
@@ -216,6 +222,10 @@ public class MultiTextCompletion : ITextGenerationService
         {
             while (await this._dataCollectionChannel.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
             {
+                // Level 1 of the double queue: the series below is the batch accumulated until now, its size is the
+                // figure a listener sees the producer burst coalesce into.
+                using var collectActivity = MultiConnectorDiagnostics.CollectSource.StartActivity(MultiConnectorDiagnostics.CollectSamplesActivityName, ActivityKind.Consumer);
+
                 var testSeries = new List<ConnectorTest>();
 
                 while (this._dataCollectionChannel.Reader.TryRead(out var newSample))
@@ -237,9 +247,29 @@ public class MultiTextCompletion : ITextGenerationService
 
                 this._logger?.LogTrace(message: "CollectSamplesAsync collected a new ConnectorTest series to analyze", testSeries);
 
-                var analysisJob = new AnalysisJob(this._settings, this._textCompletions, this._logger, cancellationToken);
+                var analysisJob = new AnalysisJob(this._settings, this._textCompletions, this._logger, cancellationToken)
+                {
+                    // Explicit parenting: the analysis runs on its own long running task, so the ambient activity
+                    // there is unrelated to this series. Carrying the context lets the analysis span nest under it.
+                    ParentActivityContext = collectActivity?.Context ?? default,
+                };
+
                 // Save the tests
                 var needTest = this._settings.AnalysisSettings.SaveSamplesReturnTestsNeeded(testSeries, analysisJob);
+
+                if (collectActivity != null)
+                {
+                    collectActivity.SetTag(MultiConnectorDiagnostics.BatchSizeTag, testSeries.Count);
+                    collectActivity.SetTag(MultiConnectorDiagnostics.ConnectorNameTag, string.Join(", ", testSeries.Select(test => test.ConnectorName).Distinct(StringComparer.Ordinal)));
+
+                    var modelIds = testSeries.Select(test => test.RequestSettings?.ModelId).Where(modelId => !string.IsNullOrEmpty(modelId)).Distinct(StringComparer.Ordinal).ToList();
+                    if (modelIds.Count > 0)
+                    {
+                        collectActivity.SetTag(MultiConnectorDiagnostics.ModelNameTag, string.Join(", ", modelIds));
+                    }
+
+                    collectActivity.SetTag(MultiConnectorDiagnostics.JobForwardedTag, needTest);
+                }
 
                 if (needTest)
                 {

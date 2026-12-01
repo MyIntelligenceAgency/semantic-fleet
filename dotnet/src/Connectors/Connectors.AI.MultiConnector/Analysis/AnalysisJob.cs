@@ -49,6 +49,14 @@ public class AnalysisJob : TestEvent
     public CancellationToken CancellationToken { get; }
 
     /// <summary>
+    /// Gets or sets the context of the collection span that produced this job.
+    /// The analysis runs on its own long running task, so the ambient activity there is unrelated to the series that
+    /// triggered it: carrying the context explicitly lets the analysis span nest under its collection span.
+    /// </summary>
+    [JsonIgnore]
+    public ActivityContext ParentActivityContext { get; set; }
+
+    /// <summary>
     /// Initializes a new instance of the AnalysisJob class.
     /// </summary>
     /// <param name="settings">The settings for the MultiTextCompletion.</param>
