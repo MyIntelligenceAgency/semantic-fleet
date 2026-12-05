@@ -11,6 +11,7 @@ using Microsoft.Extensions.Logging;
 using MyIA.SemanticKernel.Connectors.AI.MultiConnector;
 using MyIA.SemanticKernel.Connectors.AI.MultiConnector.Analysis;
 using MyIA.SemanticKernel.Connectors.AI.MultiConnector.ArithmeticMocks;
+using MyIA.SemanticKernel.Connectors.AI.MultiConnector.PromptSettings;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -157,20 +158,45 @@ public sealed class MultiConnectorTextCompletionTests : MultiConnectorTestsBase
         var multiConnector = new MultiTextCompletion(settings, completions[0], this.CleanupToken.Token, loggerFactory: this.TestOutputHelper, otherCompletions: completions.Skip(1).ToArray());
 
         // Create a task completion source to signal the completion of the optimization
-        var optimizationCompletedTaskSource = new TaskCompletionSource<SuggestionCompletedEventArgs>();
+        var optimizationCompletedTaskSource = new TaskCompletionSource<SuggestionCompletedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // The collection of the samples is asynchronous: the prompts of the burst are sampled in one or
+        // several batches, and the analysis raises one suggestion per run, a run covering only the
+        // batches queued when it starts. The optimization is complete once every prompt type of the
+        // test has been vetted, whichever run vetted it (semantic-fleet #123).
+        var collectedPrompts = new HashSet<string>();
+        var collectionCompleted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        settings.AnalysisSettings.SamplesReceived += (sender, args) =>
+        {
+            lock (collectedPrompts)
+            {
+                foreach (var sample in args.NewSamples)
+                {
+                    collectedPrompts.Add(sample.Prompt);
+                }
+
+                if (collectedPrompts.Count >= completionJobs.Length)
+                {
+                    collectionCompleted.TrySetResult(true);
+                }
+            }
+        };
 
         // Subscribe to the OptimizationCompleted event
         settings.AnalysisSettings.SuggestionCompleted += (sender, args) =>
         {
-            // Signal the completion of the optimization
-            optimizationCompletedTaskSource.SetResult(args);
+            // Signal the completion of the optimization, once every prompt type has been vetted
+            if (AllPromptTypesVetted(args.SuggestedSettings, completionJobs))
+            {
+                optimizationCompletedTaskSource.TrySetResult(args);
+            }
         };
 
         // Subscribe to the OptimizationCompleted event
         settings.AnalysisSettings.AnalysisTaskCrashed += (sender, args) =>
         {
             // Signal the completion of the optimization
-            optimizationCompletedTaskSource.SetException(args.CrashEvent.Exception);
+            optimizationCompletedTaskSource.TrySetException(args.CrashEvent.Exception);
         };
 
         //Act
@@ -185,11 +211,24 @@ public sealed class MultiConnectorTextCompletionTests : MultiConnectorTestsBase
         // We disable prompt sampling to ensure no other tests are generated
         settings.EnablePromptSampling = false;
 
+        // The collection stage is over once every prompt of the burst has been sampled
+        await collectionCompleted.Task.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+
         // release optimization task
         settings.AnalysisSettings.AnalysisAwaitsManualTrigger = false;
-        settings.AnalysisSettings.ReleaseAnalysisTasks();
+
+        // The analysis registers its wait on its own thread: a release arriving before that registration
+        // is lost, so the release is repeated until the suggestion arrives (same discipline as
+        // MultiConnectorTelemetryTests).
+        var releaseDeadline = DateTime.UtcNow.AddSeconds(30);
+        while (!optimizationCompletedTaskSource.Task.IsCompleted && DateTime.UtcNow < releaseDeadline)
+        {
+            settings.AnalysisSettings.ReleaseAnalysisTasks();
+            await Task.Delay(50).ConfigureAwait(false);
+        }
+
         // Get the optimization results
-        var optimizationResults = await optimizationCompletedTaskSource.Task.ConfigureAwait(false);
+        var optimizationResults = await optimizationCompletedTaskSource.Task.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
 
         creditor.Reset();
 
@@ -226,5 +265,24 @@ public sealed class MultiConnectorTextCompletionTests : MultiConnectorTestsBase
             var expectedName = expectedConnector == "Primary" ? "Primary" : $"Secondary - {operation}";
             Assert.Equal(expectedName, chosen.namedTextCompletion.Name);
         }
+    }
+
+    /// <summary>
+    /// Determines whether the analysis has vetted the specialized secondary connector of every prompt of the theory.
+    /// </summary>
+    private static bool AllPromptTypesVetted(MultiTextCompletionSettings suggestedSettings, CompletionJob[] completionJobs)
+    {
+        foreach (var completionJob in completionJobs)
+        {
+            var promptSettings = suggestedSettings.GetPromptSettings(completionJob, out _);
+            var operation = ArithmeticEngine.ParsePrompt(completionJob.Prompt).operation;
+            if (!promptSettings.ConnectorSettingsDictionary.TryGetValue($"Secondary - {operation}", out PromptConnectorSettings? connectorSettings)
+                || connectorSettings.VettingLevel <= VettingLevel.None)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 }
