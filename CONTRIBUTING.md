@@ -1,5 +1,8 @@
 # Contributing to Semantic Fleet
 
+<!-- Qualification probe 2 for jsboige/CoursIA#21356 : first pull_request_target
+     event since the label-pr trigger was rewritten in long form (#130). -->
+
 You can contribute to any project of Semantic Fleet with issues and pull requests (PRs). Simply
 filing issues for problems you encounter is a great way to contribute. Contributing
 code is greatly appreciated.
