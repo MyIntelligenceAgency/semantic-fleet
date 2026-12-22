@@ -1,5 +1,8 @@
 # Contributing to Semantic Fleet
 
+<!-- Qualification probe for jsboige/CoursIA#21356 : verifies that the
+     `Label pull request` workflow (actions/labeler@v7) starts and succeeds. -->
+
 You can contribute to any project of Semantic Fleet with issues and pull requests (PRs). Simply
 filing issues for problems you encounter is a great way to contribute. Contributing
 code is greatly appreciated.
